@@ -51,12 +51,13 @@ type field struct {
 	typ         fieldType
 	description string
 
-	required  bool
-	forceNew  bool
-	computed  bool
-	sensitive bool
-	writeOnly bool
-	fallback  string
+	required       bool
+	forceNew       bool
+	computed       bool
+	sensitive      bool
+	writeOnly      bool
+	fallback       string
+	preserveNested bool
 
 	fields []field
 }
@@ -117,6 +118,15 @@ func (f field) password() field {
 
 func (f field) defaults(value string) field {
 	f.fallback = value
+	return f
+}
+
+// keepNested keeps the value Casdoor has for an unset attribute of an object
+// list instead of writing a default. Use it for lists whose entries carry
+// values that the configuration does not need to repeat, such as the CSS of
+// Casdoor's default sign-in items.
+func (f field) keepNested() field {
+	f.preserveNested = true
 	return f
 }
 
@@ -205,7 +215,7 @@ func (f field) schemaAttribute() schema.Attribute {
 		}
 		attributes := map[string]schema.Attribute{}
 		for _, sub := range f.fields {
-			attributes[sub.name] = sub.nestedAttribute()
+			attributes[sub.name] = sub.nestedAttribute(f.preserveNested)
 		}
 		return schema.ListNestedAttribute{MarkdownDescription: f.description, NestedObject: schema.NestedAttributeObject{Attributes: attributes}, Required: required, Optional: optional, Computed: computed, PlanModifiers: modifiers}
 	default:
@@ -224,14 +234,27 @@ func (f field) schemaAttribute() schema.Attribute {
 	}
 }
 
-func (f field) nestedAttribute() schema.Attribute {
+func (f field) nestedAttribute(keepUnset bool) schema.Attribute {
 	if f.required {
 		return schema.StringAttribute{MarkdownDescription: f.description, Required: true}
+	}
+
+	if keepUnset {
+		switch f.typ {
+		case boolField:
+			return schema.BoolAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()}}
+		case stringListField:
+			return schema.ListAttribute{MarkdownDescription: f.description, ElementType: types.StringType, Optional: true, Computed: true, PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()}}
+		default:
+			return schema.StringAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}}
+		}
 	}
 
 	switch f.typ {
 	case boolField:
 		return schema.BoolAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, Default: booldefault.StaticBool(false)}
+	case stringListField:
+		return schema.ListAttribute{MarkdownDescription: f.description, ElementType: types.StringType, Optional: true, Computed: true}
 	default:
 		return schema.StringAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, Default: stringdefault.StaticString("")}
 	}
@@ -329,7 +352,11 @@ func (f field) fromValue(value attr.Value, existing any) any {
 				m[k] = v
 			}
 			for _, sub := range f.fields {
-				m[sub.key] = sub.fromValue(attrs[sub.name], m[sub.key])
+				value := attrs[sub.name]
+				if value == nil || (f.preserveNested && (value.IsNull() || value.IsUnknown())) {
+					continue
+				}
+				m[sub.key] = sub.fromValue(value, m[sub.key])
 			}
 			res = append(res, m)
 		}

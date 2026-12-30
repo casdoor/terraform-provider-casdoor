@@ -36,6 +36,35 @@ resource "casdoor_application" "portal" {
       rule        = "None"
     },
   ]
+
+  # The lists are authoritative: include every item the page should show.
+  signup_items = [
+    { name = "ID", visible = false, required = true, rule = "Random" },
+    { name = "Username", visible = true, required = true, rule = "None" },
+    { name = "Display name", visible = true, required = true, rule = "None" },
+    { name = "Password", visible = false, required = false, rule = "None" },
+    { name = "Confirm password", visible = false, required = false, rule = "None" },
+    { name = "Email", visible = true, required = true, rule = "None" },
+    { name = "Phone", visible = false, required = false, rule = "None" },
+    { name = "Agreement", visible = false, required = false, rule = "None" },
+    { name = "Tag", visible = false, required = false, rule = "None" },
+    { name = "Languages", visible = false, required = false, rule = "None" },
+  ]
+
+  signin_items = [
+    { name = "Back button", visible = true },
+    { name = "Languages", visible = false },
+    { name = "Logo", visible = true },
+    { name = "Signin methods", visible = true },
+    { name = "Username", visible = true },
+    { name = "Password", visible = false },
+    { name = "Verification code", visible = true },
+    { name = "Agreement", visible = false },
+    { name = "Forgot password?", visible = false },
+    { name = "Login button", visible = true },
+    { name = "Signup link", visible = true },
+    { name = "Providers", visible = false },
+  ]
 }
 
 output "portal_client_id" {
@@ -120,9 +149,11 @@ output "portal_client_secret" {
 - `saml_reply_url` (String) The assertion consumer service URL of the SAML service provider.
 - `saml_single_logout_url` (String) The single logout URL of the SAML service provider.
 - `signin_html` (String) The HTML shown on the sign-in page.
+- `signin_items` (Attributes List) The sign-in form items shown on the sign-in page. The list is authoritative: include every item the page should show. An attribute left out of an item keeps its current value. (see [below for nested schema](#nestedatt--signin_items))
 - `signin_methods` (Attributes List) The sign-in methods shown on the sign-in page. (see [below for nested schema](#nestedatt--signin_methods))
 - `signin_url` (String) A custom sign-in page URL.
 - `signup_html` (String) The HTML shown on the sign-up page.
+- `signup_items` (Attributes List) The sign-up form items shown on the sign-up page. The list is authoritative: include every item the form should show. An attribute left out of an item keeps its current value. (see [below for nested schema](#nestedatt--signup_items))
 - `signup_url` (String) A custom sign-up page URL.
 - `tags` (List of String) The tags.
 - `terms_of_use` (String) The URL of the terms of use.
@@ -170,6 +201,23 @@ Optional:
 - `value` (String) The value of the attribute.
 
 
+<a id="nestedatt--signin_items"></a>
+### Nested Schema for `signin_items`
+
+Required:
+
+- `name` (String) The sign-in item, e.g. `Back button`, `Logo` or `Forgot password?`.
+
+Optional:
+
+- `custom_css` (String) The custom CSS of the item.
+- `is_custom` (Boolean) Whether the item is custom.
+- `label` (String) The label of the item.
+- `placeholder` (String) The placeholder of the item.
+- `rule` (String) The rule of the item.
+- `visible` (Boolean) Whether the item is shown on the sign-in page.
+
+
 <a id="nestedatt--signin_methods"></a>
 ### Nested Schema for `signin_methods`
 
@@ -181,6 +229,27 @@ Optional:
 
 - `display_name` (String) The label of the method.
 - `rule` (String) The rule of the method, e.g. `All`.
+
+
+<a id="nestedatt--signup_items"></a>
+### Nested Schema for `signup_items`
+
+Required:
+
+- `name` (String) The sign-up item, e.g. `Username`, `Email` or `Password`.
+
+Optional:
+
+- `custom_css` (String) The custom CSS of the item.
+- `label` (String) The label of the item.
+- `options` (List of String) The options of a select-type item.
+- `placeholder` (String) The placeholder of the item.
+- `prompted` (Boolean) Whether the item is prompted.
+- `regex` (String) The regex pattern of the item.
+- `required` (Boolean) Whether the item is required.
+- `rule` (String) The validation rule of the item.
+- `type` (String) The type of the item.
+- `visible` (Boolean) Whether the item is shown on the sign-up page.
 
 
 <a id="nestedatt--token_attributes"></a>
