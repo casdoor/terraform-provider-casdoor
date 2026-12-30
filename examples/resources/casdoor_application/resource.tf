@@ -24,8 +24,8 @@ resource "casdoor_application" "portal" {
     { name = "ID", visible = false, required = true, rule = "Random" },
     { name = "Username", visible = true, required = true, rule = "None" },
     { name = "Display name", visible = true, required = true, rule = "None" },
-    { name = "Password", visible = false, required = false, rule = "None" },
-    { name = "Confirm password", visible = false, required = false, rule = "None" },
+    { name = "Password", visible = true, required = true, rule = "None" },
+    { name = "Confirm password", visible = true, required = true, rule = "None" },
     { name = "Email", visible = true, required = true, rule = "None" },
     { name = "Phone", visible = false, required = false, rule = "None" },
     { name = "Agreement", visible = false, required = false, rule = "None" },
@@ -39,13 +39,13 @@ resource "casdoor_application" "portal" {
     { name = "Logo", visible = true },
     { name = "Signin methods", visible = true },
     { name = "Username", visible = true },
-    { name = "Password", visible = false },
-    { name = "Verification code", visible = true },
+    { name = "Password", visible = true },
+    { name = "Verification code", visible = false },
     { name = "Agreement", visible = false },
     { name = "Forgot password?", visible = false },
     { name = "Login button", visible = true },
     { name = "Signup link", visible = true },
-    { name = "Providers", visible = false },
+    { name = "Providers", visible = true },
   ]
 }
 

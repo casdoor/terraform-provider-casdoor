@@ -15,7 +15,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -124,12 +126,25 @@ func (r *objectResource) Create(ctx context.Context, req resource.CreateRequest,
 		"name":        name,
 		"createdTime": casdoorsdk.GetCurrentTime(),
 	}
-	r.overlay(obj, attrs)
+	deferred := r.deferredCreateFields(attrs)
+	r.overlay(obj, attrs, deferred)
 
 	err := modifyObject(r.client, "add-"+r.kind.api, id, obj)
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Failed to create %s %s", r.kind.name, id), err.Error())
 		return
+	}
+
+	if len(deferred) > 0 {
+		if err := r.applyDeferredCreateFields(id, attrs, deferred); err != nil {
+			// Record the already-created object in state before returning the error
+			// so Terraform tracks (and taints) it rather than leaving an orphan.
+			var readDiags diag.Diagnostics
+			r.readInto(ctx, id, attrs, &resp.State, &readDiags)
+			resp.Diagnostics.AddError(fmt.Sprintf("Failed to update %s %s", r.kind.name, id), err.Error())
+			resp.Diagnostics.Append(readDiags...)
+			return
+		}
 	}
 
 	r.readInto(ctx, id, attrs, &resp.State, &resp.Diagnostics)
@@ -180,7 +195,7 @@ func (r *objectResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
-	r.overlay(obj, attrs)
+	r.overlay(obj, attrs, nil)
 	err = modifyObject(r.client, "update-"+r.kind.api, id, obj)
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Failed to update %s %s", r.kind.name, id), err.Error())
@@ -252,14 +267,74 @@ func (r *objectResource) ImportState(ctx context.Context, req resource.ImportSta
 	}
 }
 
-func (r *objectResource) overlay(obj map[string]any, attrs map[string]attr.Value) {
+func (r *objectResource) deferredCreateFields(attrs map[string]attr.Value) map[string]bool {
+	var deferred map[string]bool
 	for _, f := range r.kind.fields {
+		if !f.preserveNested {
+			continue
+		}
+		value := attrs[f.name]
+		if value == nil || value.IsNull() || value.IsUnknown() {
+			continue
+		}
+		if hasUnknownNestedAttr(value) {
+			if deferred == nil {
+				deferred = map[string]bool{}
+			}
+			deferred[f.name] = true
+		}
+	}
+	return deferred
+}
+
+func (r *objectResource) applyDeferredCreateFields(id string, attrs map[string]attr.Value, deferred map[string]bool) error {
+	obj, err := getObject(r.client, r.kind.api, id)
+	if err != nil {
+		return err
+	}
+	if obj == nil {
+		return fmt.Errorf("the object was not found after it was created")
+	}
+
+	changed := false
+	for _, f := range r.kind.fields {
+		if !deferred[f.name] {
+			continue
+		}
+		before := obj[f.key]
+		after := f.fromValue(attrs[f.name], before)
+		if !jsonValuesEqual(before, after) {
+			obj[f.key] = after
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+
+	return modifyObject(r.client, "update-"+r.kind.api, id, obj)
+}
+
+func (r *objectResource) overlay(obj map[string]any, attrs map[string]attr.Value, skip map[string]bool) {
+	for _, f := range r.kind.fields {
+		if skip[f.name] {
+			continue
+		}
 		value := attrs[f.name]
 		if f.computed || value == nil || value.IsNull() || value.IsUnknown() {
 			continue
 		}
 		obj[f.key] = f.fromValue(value, obj[f.key])
 	}
+}
+
+func jsonValuesEqual(a, b any) bool {
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
 }
 
 func (r *objectResource) readInto(ctx context.Context, id string, prior map[string]attr.Value, state stateSetter, diags *diag.Diagnostics) {

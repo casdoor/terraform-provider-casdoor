@@ -15,21 +15,25 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/float64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -58,6 +62,9 @@ type field struct {
 	writeOnly      bool
 	fallback       string
 	preserveNested bool
+
+	listValidators []validator.List
+	listModifiers  []planmodifier.List
 
 	fields []field
 }
@@ -127,6 +134,20 @@ func (f field) defaults(value string) field {
 // Casdoor's default sign-in items.
 func (f field) keepNested() field {
 	f.preserveNested = true
+	return f
+}
+
+func (f field) nonEmpty() field {
+	return f.listValidator(nonEmptyListValidator{})
+}
+
+func (f field) listValidator(v validator.List) field {
+	f.listValidators = append(append([]validator.List(nil), f.listValidators...), v)
+	return f
+}
+
+func (f field) listPlanModifier(m planmodifier.List) field {
+	f.listModifiers = append(append([]planmodifier.List(nil), f.listModifiers...), m)
 	return f
 }
 
@@ -211,13 +232,25 @@ func (f field) schemaAttribute() schema.Attribute {
 	case objectListField:
 		var modifiers []planmodifier.List
 		if computed {
-			modifiers = append(modifiers, listplanmodifier.UseStateForUnknown())
+			modifiers = append(modifiers, listplanmodifier.UseNonNullStateForUnknown())
 		}
+		if f.preserveNested {
+			modifiers = append(modifiers, keepNestedModifier{fields: f.fields})
+		}
+		modifiers = append(modifiers, f.listModifiers...)
 		attributes := map[string]schema.Attribute{}
 		for _, sub := range f.fields {
 			attributes[sub.name] = sub.nestedAttribute(f.preserveNested)
 		}
-		return schema.ListNestedAttribute{MarkdownDescription: f.description, NestedObject: schema.NestedAttributeObject{Attributes: attributes}, Required: required, Optional: optional, Computed: computed, PlanModifiers: modifiers}
+		return schema.ListNestedAttribute{
+			MarkdownDescription: f.description,
+			NestedObject:        schema.NestedAttributeObject{Attributes: attributes},
+			Required:            required,
+			Optional:            optional,
+			Computed:            computed,
+			PlanModifiers:       modifiers,
+			Validators:          f.listValidators,
+		}
 	default:
 		var modifiers []planmodifier.String
 		if computed && f.fallback == "" {
@@ -242,11 +275,11 @@ func (f field) nestedAttribute(keepUnset bool) schema.Attribute {
 	if keepUnset {
 		switch f.typ {
 		case boolField:
-			return schema.BoolAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()}}
+			return schema.BoolAttribute{MarkdownDescription: f.description, Optional: true, Computed: true}
 		case stringListField:
-			return schema.ListAttribute{MarkdownDescription: f.description, ElementType: types.StringType, Optional: true, Computed: true, PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()}}
+			return schema.ListAttribute{MarkdownDescription: f.description, ElementType: types.StringType, Optional: true, Computed: true}
 		default:
-			return schema.StringAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}}
+			return schema.StringAttribute{MarkdownDescription: f.description, Optional: true, Computed: true}
 		}
 	}
 
@@ -254,9 +287,316 @@ func (f field) nestedAttribute(keepUnset bool) schema.Attribute {
 	case boolField:
 		return schema.BoolAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, Default: booldefault.StaticBool(false)}
 	case stringListField:
-		return schema.ListAttribute{MarkdownDescription: f.description, ElementType: types.StringType, Optional: true, Computed: true}
+		return schema.ListAttribute{MarkdownDescription: f.description, ElementType: types.StringType, Optional: true, Computed: true, Default: listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{}))}
 	default:
 		return schema.StringAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, Default: stringdefault.StaticString("")}
+	}
+}
+
+// keepNestedModifier copies unset nested attributes from the matching item in
+// prior state, keyed by "name" rather than list index. This avoids copying
+// attributes across different items when a list is reordered or shortened, and
+// avoids copying null onto newly appended items.
+type keepNestedModifier struct {
+	fields []field
+}
+
+func (m keepNestedModifier) Description(_ context.Context) string {
+	return "Preserves unset attributes of each item from prior state, matching items by name."
+}
+
+func (m keepNestedModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m keepNestedModifier) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() {
+		return
+	}
+	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+
+	priorByName := map[string][]map[string]attr.Value{}
+	for _, elem := range req.StateValue.Elements() {
+		obj, ok := elem.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		name, ok := attrs["name"].(types.String)
+		if !ok || name.IsNull() || name.IsUnknown() {
+			continue
+		}
+		itemName := name.ValueString()
+		priorByName[itemName] = append(priorByName[itemName], attrs)
+	}
+	if len(priorByName) == 0 {
+		return
+	}
+
+	configElems := req.ConfigValue.Elements()
+	planElems := req.PlanValue.Elements()
+	if len(planElems) != len(configElems) {
+		return
+	}
+
+	changed := false
+	seen := map[string]int{}
+	newElems := make([]attr.Value, len(planElems))
+	for i, planElem := range planElems {
+		newElems[i] = planElem
+
+		planObj, ok := planElem.(types.Object)
+		if !ok || planObj.IsNull() || planObj.IsUnknown() {
+			continue
+		}
+		configObj, ok := configElems[i].(types.Object)
+		if !ok || configObj.IsNull() || configObj.IsUnknown() {
+			continue
+		}
+
+		planAttrs := planObj.Attributes()
+		configAttrs := configObj.Attributes()
+		name, ok := planAttrs["name"].(types.String)
+		if !ok || name.IsNull() || name.IsUnknown() {
+			continue
+		}
+
+		itemName := name.ValueString()
+		priorList := priorByName[itemName]
+		occ := seen[itemName]
+		seen[itemName]++
+		if occ >= len(priorList) {
+			continue
+		}
+		priorAttrs := priorList[occ]
+
+		updatedAttrs := make(map[string]attr.Value, len(planAttrs))
+		for k, v := range planAttrs {
+			updatedAttrs[k] = v
+		}
+
+		objChanged := false
+		for _, sub := range m.fields {
+			cfgVal := configAttrs[sub.name]
+			planVal := updatedAttrs[sub.name]
+			priorVal := priorAttrs[sub.name]
+			if cfgVal != nil && cfgVal.IsNull() && planVal != nil && planVal.IsUnknown() && priorVal != nil && !priorVal.IsNull() && !priorVal.IsUnknown() {
+				updatedAttrs[sub.name] = priorVal
+				objChanged = true
+			}
+		}
+
+		if objChanged {
+			obj, diags := types.ObjectValue(planObj.AttributeTypes(ctx), updatedAttrs)
+			resp.Diagnostics.Append(diags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			newElems[i] = obj
+			changed = true
+		}
+	}
+
+	if !changed {
+		return
+	}
+
+	listVal, diags := types.ListValue(req.PlanValue.ElementType(ctx), newElems)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.PlanValue = listVal
+}
+
+// nonEmptyListValidator rejects an explicitly configured empty list. Casdoor
+// fills default items when signinItems/signupItems is empty on create (and on
+// update for signinItems), which would otherwise fail apply with an
+// inconsistent result.
+type nonEmptyListValidator struct{}
+
+func (v nonEmptyListValidator) Description(_ context.Context) string {
+	return "list must contain at least one element when configured"
+}
+
+func (v nonEmptyListValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v nonEmptyListValidator) ValidateList(_ context.Context, req validator.ListRequest, resp *validator.ListResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if len(req.ConfigValue.Elements()) == 0 {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Empty list is not allowed",
+			fmt.Sprintf("%s cannot be empty because Casdoor fills default items when the list is empty. Omit %s to keep Casdoor's items, or include at least one item.", req.Path, req.Path),
+		)
+	}
+}
+
+// signinItemLabelCheck guards against Casdoor's extendApplicationWithSigninItems
+// legacy migration, which copies label into customCss and clears label whenever
+// label is non-empty and customCss is empty.
+type signinItemLabelCheck struct{}
+
+func (c signinItemLabelCheck) Description(_ context.Context) string {
+	return "requires a non-empty custom_css when a signin_items entry sets label"
+}
+
+func (c signinItemLabelCheck) MarkdownDescription(ctx context.Context) string {
+	return c.Description(ctx)
+}
+
+func (c signinItemLabelCheck) ValidateList(_ context.Context, req validator.ListRequest, resp *validator.ListResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	for i, elem := range req.ConfigValue.Elements() {
+		obj, ok := elem.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		label, ok := attrs["label"].(types.String)
+		if !ok || label.IsNull() || label.IsUnknown() || label.ValueString() == "" {
+			continue
+		}
+		css, ok := attrs["custom_css"].(types.String)
+		if ok && !css.IsNull() && !css.IsUnknown() && css.ValueString() == "" {
+			resp.Diagnostics.AddAttributeError(
+				req.Path.AtListIndex(i).AtName("label"),
+				"Invalid signin_items label without custom_css",
+				"Casdoor moves label into custom_css whenever custom_css is empty. Set a non-empty custom_css when configuring label.",
+			)
+		}
+	}
+}
+
+func (c signinItemLabelCheck) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if req.Plan.Raw.IsNull() || req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+
+	configElems := req.ConfigValue.Elements()
+	planElems := req.PlanValue.Elements()
+	if len(planElems) != len(configElems) {
+		return
+	}
+
+	// Detect replacement (name change) so prior-state checks from the replaced
+	// application do not reject a config that will receive fresh defaults.
+	replacing := false
+	if !req.State.Raw.IsNull() {
+		var stateName, cfgName types.String
+		if !req.State.GetAttribute(ctx, path.Root("name"), &stateName).HasError() &&
+			!req.Config.GetAttribute(ctx, path.Root("name"), &cfgName).HasError() {
+			replacing = cfgName.IsUnknown() || !stateName.Equal(cfgName)
+		}
+	}
+
+	hasKnownPriorList := !replacing && !req.State.Raw.IsNull() && !req.StateValue.IsNull() && !req.StateValue.IsUnknown()
+	priorCounts := map[string]int{}
+	if hasKnownPriorList {
+		for _, elem := range req.StateValue.Elements() {
+			obj, ok := elem.(types.Object)
+			if !ok || obj.IsNull() || obj.IsUnknown() {
+				continue
+			}
+			if name, ok := obj.Attributes()["name"].(types.String); ok && !name.IsNull() && !name.IsUnknown() {
+				priorCounts[name.ValueString()]++
+			}
+		}
+	}
+
+	seen := map[string]int{}
+	for i, planElem := range planElems {
+		planObj, ok := planElem.(types.Object)
+		if !ok || planObj.IsNull() || planObj.IsUnknown() {
+			continue
+		}
+		configObj, ok := configElems[i].(types.Object)
+		if !ok || configObj.IsNull() || configObj.IsUnknown() {
+			continue
+		}
+
+		planAttrs := planObj.Attributes()
+		configAttrs := configObj.Attributes()
+
+		itemName := ""
+		nameKnown := false
+		occ := 0
+		if name, ok := planAttrs["name"].(types.String); ok && !name.IsNull() && !name.IsUnknown() {
+			itemName = name.ValueString()
+			nameKnown = true
+			occ = seen[itemName]
+			seen[itemName]++
+		}
+
+		label, ok := planAttrs["label"].(types.String)
+		if !ok || label.IsNull() || label.IsUnknown() || label.ValueString() == "" {
+			continue
+		}
+
+		cfgCss, ok := configAttrs["custom_css"].(types.String)
+		if !ok {
+			continue
+		}
+		planCss, ok := planAttrs["custom_css"].(types.String)
+		if !ok {
+			continue
+		}
+
+		// Explicit empty custom_css always fails regardless of create/update/replace.
+		if !cfgCss.IsNull() && !cfgCss.IsUnknown() && cfgCss.ValueString() == "" {
+			resp.Diagnostics.AddAttributeError(
+				req.Path.AtListIndex(i).AtName("label"),
+				"Invalid signin_items label without custom_css",
+				"Casdoor moves label into custom_css whenever custom_css is empty. Set a non-empty custom_css when configuring label.",
+			)
+			continue
+		}
+
+		// If custom_css is configured to a non-empty or dynamic unknown value, allow it.
+		if !cfgCss.IsNull() {
+			continue
+		}
+
+		isCustomAttr, _ := planAttrs["is_custom"].(types.Bool)
+		isCustom := !isCustomAttr.IsNull() && !isCustomAttr.IsUnknown() && isCustomAttr.ValueBool()
+
+		if hasKnownPriorList {
+			if !planCss.IsNull() && !planCss.IsUnknown() && planCss.ValueString() == "" {
+				resp.Diagnostics.AddAttributeError(
+					req.Path.AtListIndex(i).AtName("label"),
+					"Invalid signin_items label without custom_css",
+					"This item currently has an empty custom_css, and Casdoor moves label into custom_css whenever custom_css is empty. Set a non-empty custom_css when configuring label.",
+				)
+				continue
+			}
+			if planCss.IsUnknown() && (isCustom || (nameKnown && occ >= priorCounts[itemName])) {
+				resp.Diagnostics.AddAttributeError(
+					req.Path.AtListIndex(i).AtName("label"),
+					"Invalid signin_items label without custom_css",
+					"New sign-in items have an empty custom_css by default, and Casdoor moves label into custom_css whenever custom_css is empty. Set a non-empty custom_css when configuring label.",
+				)
+			}
+		} else if (req.State.Raw.IsNull() || replacing) && isCustom {
+			resp.Diagnostics.AddAttributeError(
+				req.Path.AtListIndex(i).AtName("label"),
+				"Invalid signin_items label without custom_css",
+				"Custom sign-in items have an empty custom_css by default, and Casdoor moves label into custom_css whenever custom_css is empty. Set a non-empty custom_css when configuring label.",
+			)
+		}
 	}
 }
 
@@ -335,28 +675,39 @@ func (f field) fromValue(value attr.Value, existing any) any {
 		}
 		return res
 	case objectListField:
-		old := map[string]map[string]any{}
+		old := map[string][]map[string]any{}
 		items, _ := existing.([]any)
 		for _, item := range items {
 			if m, ok := item.(map[string]any); ok {
-				old[toString(m["name"])] = m
+				name := toString(m["name"])
+				old[name] = append(old[name], m)
 			}
 		}
 
+		seen := map[string]int{}
 		res := []map[string]any{}
 		for _, elem := range value.(types.List).Elements() {
-			attrs := elem.(types.Object).Attributes()
-			name := attrs["name"].(types.String).ValueString()
+			obj, ok := elem.(types.Object)
+			if !ok || obj.IsNull() || obj.IsUnknown() {
+				continue
+			}
+			attrs := obj.Attributes()
+			nameAttr, _ := attrs["name"].(types.String)
+			name := nameAttr.ValueString()
+			occ := seen[name]
+			seen[name]++
 			m := map[string]any{}
-			for k, v := range old[name] {
-				m[k] = v
+			if occ < len(old[name]) {
+				for k, v := range old[name][occ] {
+					m[k] = v
+				}
 			}
 			for _, sub := range f.fields {
-				value := attrs[sub.name]
-				if value == nil || (f.preserveNested && (value.IsNull() || value.IsUnknown())) {
+				subVal := attrs[sub.name]
+				if subVal == nil || (f.preserveNested && (subVal.IsNull() || subVal.IsUnknown())) {
 					continue
 				}
-				m[sub.key] = sub.fromValue(value, m[sub.key])
+				m[sub.key] = sub.fromValue(subVal, m[sub.key])
 			}
 			res = append(res, m)
 		}
@@ -383,6 +734,25 @@ func (f field) nullValue() attr.Value {
 	default:
 		return types.StringNull()
 	}
+}
+
+func hasUnknownNestedAttr(value attr.Value) bool {
+	list, ok := value.(types.List)
+	if !ok || list.IsNull() || list.IsUnknown() {
+		return false
+	}
+	for _, elem := range list.Elements() {
+		obj, ok := elem.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		for _, attrVal := range obj.Attributes() {
+			if attrVal != nil && attrVal.IsUnknown() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func toNumber(raw any) json.Number {
