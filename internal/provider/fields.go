@@ -15,6 +15,7 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/float64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -57,6 +59,7 @@ type field struct {
 	sensitive bool
 	writeOnly bool
 	fallback  string
+	keep      bool
 
 	fields []field
 }
@@ -117,6 +120,13 @@ func (f field) password() field {
 
 func (f field) defaults(value string) field {
 	f.fallback = value
+	return f
+}
+
+// keepUnset makes an attribute left out of an item of an object list keep
+// the value Casdoor has for that item instead of being reset.
+func (f field) keepUnset() field {
+	f.keep = true
 	return f
 }
 
@@ -203,9 +213,12 @@ func (f field) schemaAttribute() schema.Attribute {
 		if computed {
 			modifiers = append(modifiers, listplanmodifier.UseStateForUnknown())
 		}
+		if f.keep {
+			modifiers = append(modifiers, keepUnsetModifier{fields: f.fields})
+		}
 		attributes := map[string]schema.Attribute{}
 		for _, sub := range f.fields {
-			attributes[sub.name] = sub.nestedAttribute()
+			attributes[sub.name] = sub.nestedAttribute(f.keep)
 		}
 		return schema.ListNestedAttribute{MarkdownDescription: f.description, NestedObject: schema.NestedAttributeObject{Attributes: attributes}, Required: required, Optional: optional, Computed: computed, PlanModifiers: modifiers}
 	default:
@@ -224,14 +237,25 @@ func (f field) schemaAttribute() schema.Attribute {
 	}
 }
 
-func (f field) nestedAttribute() schema.Attribute {
+func (f field) nestedAttribute(keep bool) schema.Attribute {
 	if f.required {
 		return schema.StringAttribute{MarkdownDescription: f.description, Required: true}
+	}
+
+	switch {
+	case keep && f.typ == boolField:
+		return schema.BoolAttribute{MarkdownDescription: f.description, Optional: true, Computed: true}
+	case keep && f.typ == stringListField:
+		return schema.ListAttribute{MarkdownDescription: f.description, ElementType: types.StringType, Optional: true, Computed: true}
+	case keep:
+		return schema.StringAttribute{MarkdownDescription: f.description, Optional: true, Computed: true}
 	}
 
 	switch f.typ {
 	case boolField:
 		return schema.BoolAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, Default: booldefault.StaticBool(false)}
+	case stringListField:
+		return schema.ListAttribute{MarkdownDescription: f.description, ElementType: types.StringType, Optional: true, Computed: true, Default: listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{}))}
 	default:
 		return schema.StringAttribute{MarkdownDescription: f.description, Optional: true, Computed: true, Default: stringdefault.StaticString("")}
 	}
@@ -312,24 +336,33 @@ func (f field) fromValue(value attr.Value, existing any) any {
 		}
 		return res
 	case objectListField:
-		old := map[string]map[string]any{}
+		old := map[string][]map[string]any{}
 		items, _ := existing.([]any)
 		for _, item := range items {
 			if m, ok := item.(map[string]any); ok {
-				old[toString(m["name"])] = m
+				name := toString(m["name"])
+				old[name] = append(old[name], m)
 			}
 		}
 
+		seen := map[string]int{}
 		res := []map[string]any{}
 		for _, elem := range value.(types.List).Elements() {
 			attrs := elem.(types.Object).Attributes()
 			name := attrs["name"].(types.String).ValueString()
 			m := map[string]any{}
-			for k, v := range old[name] {
-				m[k] = v
+			if n := seen[name]; n < len(old[name]) {
+				for k, v := range old[name][n] {
+					m[k] = v
+				}
 			}
+			seen[name]++
 			for _, sub := range f.fields {
-				m[sub.key] = sub.fromValue(attrs[sub.name], m[sub.key])
+				value := attrs[sub.name]
+				if f.keep && (value.IsNull() || value.IsUnknown()) {
+					continue
+				}
+				m[sub.key] = sub.fromValue(value, m[sub.key])
 			}
 			res = append(res, m)
 		}
@@ -356,6 +389,80 @@ func (f field) nullValue() attr.Value {
 	default:
 		return types.StringNull()
 	}
+}
+
+// keepUnsetModifier plans the current value of an attribute left out of an
+// item, taking it from the item with the same name in the state, so that
+// reordering the list does not move values between items.
+type keepUnsetModifier struct {
+	fields []field
+}
+
+func (m keepUnsetModifier) Description(context.Context) string {
+	return "Keeps the current value of an attribute left out of an item."
+}
+
+func (m keepUnsetModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m keepUnsetModifier) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+
+	prior := map[string][]map[string]attr.Value{}
+	for _, elem := range req.StateValue.Elements() {
+		attrs := elem.(types.Object).Attributes()
+		name := attrs["name"].(types.String).ValueString()
+		prior[name] = append(prior[name], attrs)
+	}
+
+	config := req.ConfigValue.Elements()
+	elems := req.PlanValue.Elements()
+	if len(config) != len(elems) {
+		return
+	}
+
+	seen := map[string]int{}
+	for i, elem := range elems {
+		item, ok := elem.(types.Object)
+		cfg, cfgOk := config[i].(types.Object)
+		if !ok || !cfgOk || item.IsUnknown() || cfg.IsUnknown() {
+			continue
+		}
+		attrs := item.Attributes()
+		name, ok := attrs["name"].(types.String)
+		if !ok || name.IsUnknown() {
+			continue
+		}
+		n := seen[name.ValueString()]
+		seen[name.ValueString()]++
+		if n >= len(prior[name.ValueString()]) {
+			continue
+		}
+		old := prior[name.ValueString()][n]
+
+		planned := map[string]attr.Value{}
+		for k, v := range attrs {
+			planned[k] = v
+		}
+		for _, sub := range m.fields {
+			if cfg.Attributes()[sub.name].IsNull() && planned[sub.name].IsUnknown() {
+				planned[sub.name] = old[sub.name]
+			}
+		}
+		obj, diags := types.ObjectValue(item.AttributeTypes(ctx), planned)
+		resp.Diagnostics.Append(diags...)
+		elems[i] = obj
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	list, diags := types.ListValue(req.PlanValue.ElementType(ctx), elems)
+	resp.Diagnostics.Append(diags...)
+	resp.PlanValue = list
 }
 
 func toNumber(raw any) json.Number {

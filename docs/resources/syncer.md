@@ -102,7 +102,7 @@ Optional:
 - `is_hashed` (Boolean) Whether the column is included in the hash that detects changes.
 - `is_key` (Boolean) Whether the column identifies the user.
 - `type` (String) The type of the column, e.g. `string`, `integer` or `boolean`.
-- `values` (String) The values of the column.
+- `values` (List of String) The values of the column.
 
 ## Import
 

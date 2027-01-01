@@ -124,12 +124,30 @@ func (r *objectResource) Create(ctx context.Context, req resource.CreateRequest,
 		"name":        name,
 		"createdTime": casdoorsdk.GetCurrentTime(),
 	}
-	r.overlay(obj, attrs)
+	r.overlay(obj, attrs, false)
 
 	err := modifyObject(r.client, "add-"+r.kind.api, id, obj)
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Failed to create %s %s", r.kind.name, id), err.Error())
 		return
+	}
+
+	// Lists whose items keep unset attributes are written after Casdoor has
+	// filled its default items, so that those items keep their defaults.
+	if r.hasKeptLists(attrs) {
+		obj, err = getObject(r.client, r.kind.api, id)
+		if err == nil && obj == nil {
+			err = fmt.Errorf("the object was not found after it was created")
+		}
+		if err == nil {
+			r.overlay(obj, attrs, true)
+			err = modifyObject(r.client, "update-"+r.kind.api, id, obj)
+		}
+		if err != nil {
+			resp.Diagnostics.AddError(fmt.Sprintf("Failed to update %s %s", r.kind.name, id), err.Error())
+			r.readInto(ctx, id, attrs, &resp.State, &resp.Diagnostics)
+			return
+		}
 	}
 
 	r.readInto(ctx, id, attrs, &resp.State, &resp.Diagnostics)
@@ -180,7 +198,7 @@ func (r *objectResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
-	r.overlay(obj, attrs)
+	r.overlay(obj, attrs, true)
 	err = modifyObject(r.client, "update-"+r.kind.api, id, obj)
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Failed to update %s %s", r.kind.name, id), err.Error())
@@ -252,14 +270,23 @@ func (r *objectResource) ImportState(ctx context.Context, req resource.ImportSta
 	}
 }
 
-func (r *objectResource) overlay(obj map[string]any, attrs map[string]attr.Value) {
+func (r *objectResource) overlay(obj map[string]any, attrs map[string]attr.Value, withKept bool) {
 	for _, f := range r.kind.fields {
 		value := attrs[f.name]
-		if f.computed || value == nil || value.IsNull() || value.IsUnknown() {
+		if f.computed || value == nil || value.IsNull() || value.IsUnknown() || (f.keep && !withKept) {
 			continue
 		}
 		obj[f.key] = f.fromValue(value, obj[f.key])
 	}
+}
+
+func (r *objectResource) hasKeptLists(attrs map[string]attr.Value) bool {
+	for _, f := range r.kind.fields {
+		if value := attrs[f.name]; f.keep && value != nil && !value.IsNull() && !value.IsUnknown() {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *objectResource) readInto(ctx context.Context, id string, prior map[string]attr.Value, state stateSetter, diags *diag.Diagnostics) {
